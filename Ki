@@ -1,0 +1,698 @@
+-- كاي · MM2 الذكي v4.0 (2026) | سحب عنقودي مبكر + ريموت CoinCollected + حماية كاملة
+-- ضعه في Auto-Execute في مشغّلك
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local cloneref = cloneref or clonereference or function(obj) return obj end
+local function SafeService(name) return cloneref(game:GetService(name)) end
+
+local Players = SafeService("Players")
+local Workspace = SafeService("Workspace")
+local RunService = SafeService("RunService")
+local HttpService = SafeService("HttpService")
+local ReplicatedStorage = SafeService("ReplicatedStorage")
+local TeleportService = SafeService("TeleportService")
+local CollectionService = SafeService("CollectionService")
+local VirtualUser = SafeService("VirtualUser")
+local GuiService = SafeService("GuiService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlaceId = game.PlaceId
+local MM2_ROOT_PLACE = 142823291
+local HAS_FIRETOUCH = (type(firetouchinterest) == "function")
+
+local httpRequest = (syn and syn.request) or (http and http.request) or http_request or request
+local function fetchText(url)
+    if httpRequest then
+        local ok, res = pcall(function() return httpRequest({ Url = url, Method = "GET" }) end)
+        if ok and res and res.StatusCode == 200 and res.Body then return res.Body, 200
+        elseif ok and res then return nil, res.StatusCode end
+    end
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if ok and body then return body, 200 end
+    return nil, 0
+end
+local function fetchJson(url)
+    local body, code = fetchText(url)
+    if body then
+        local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+        if ok then return data, 200 end
+    end
+    return nil, code
+end
+
+local WindUI
+do
+    local uiCode = fetchText("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua")
+    if uiCode then
+        local ok, lib = pcall(function() return loadstring(uiCode)() end)
+        if ok and type(lib) == "table" then WindUI = lib end
+    end
+end
+if not WindUI then return end
+if type(WindUI.SetParent) == "function" and type(gethui) == "function" then
+    pcall(function() WindUI:SetParent(gethui()) end)
+end
+
+-- ===================== الإعدادات المثالية الثابتة =====================
+local SAFE_TOP_SPEED = 25.0       -- سقف الأمان الحقيقي في MM2 2026 (بلا طرد)
+local PRONE_DEPTH = 3.8           -- عمق ثابت نائم أفقياً بلا إضاعة وقت في الصعود والهبوط
+local EARLY_TOUCH_RANGE = 8.5     -- مدى السحب المبكر عبر firetouchinterest لتجاوز سرعة المنافسين
+
+local Config = {
+    AutoFarm = true,              -- التجميع السريع نائماً تحت الأرض
+    AutoResetFull = true,         -- انتحار فوري فور الامتلاء 100%
+    AntiSteal = true,             -- تجنّب فقط العملة التي وصلها هكر قبلك (< 6 ستد)
+    ProneAngle = 90,              -- 90 نائم على البطن | -90 نائم على الظهر
+
+    AntiKick = true,              -- منع الطرد المحلي hookmetamethod
+    AntiAFK = true,               -- مانع الخمول
+    AntiFling = true,             -- منع القذف من الهكرية
+    AntiVoid = true,              -- إنقاذ من الفراغ
+
+    ServerLock = true,            -- تثبيت السيرفر الفارغ
+    AutoHopIfCrowded = true,      -- انتقال تلقائي عند الدخول لسيرفر > 4 لاعبين
+    AntiBotServer = false,        -- هروب لو وجد +2 بوتات هكرية بالسيرفر
+    MaxTargetPlayers = 3,
+    CrowdedLimit = 4,
+
+    RoleESP = false,
+    AutoGrabGun = false,
+    KillAllAfterFull = false,
+    BatterySaver = false
+}
+
+local isSearching = false
+local isLyingUnderground = false
+local currentTarget = nil
+local lockedJobId = game.JobId
+local visitedServers = { [game.JobId] = true }
+local lastResetTick = 0
+local lastBotCheckTick = 0
+local statusMsg = "جاهز — أقصى سحب آمن (25.0 + سحب مبكر)"
+
+-- تتبّع الحقيبة من ريموت اللعبة الحقيقي CoinCollected
+local remoteCurBag = 0
+local remoteMaxBag = LocalPlayer:GetAttribute("Elite") and 50 or 40
+local remoteBagFull = false
+
+pcall(function()
+    local gameplay = ReplicatedStorage:WaitForChild("Remotes", 5):WaitForChild("Gameplay", 5)
+    local coinCollected = gameplay and gameplay:FindFirstChild("CoinCollected")
+    local coinsStarted = gameplay and gameplay:FindFirstChild("CoinsStarted")
+    local roundStart = gameplay and gameplay:FindFirstChild("RoundStart")
+    local roundEnd = gameplay and gameplay:FindFirstChild("RoundEndFade")
+
+    if coinCollected and coinCollected:IsA("RemoteEvent") then
+        coinCollected.OnClientEvent:Connect(function(a1, a2, a3)
+            -- البحث عن القيمة الرقمية الحالية والقصوى أياً كان ترتيبها
+            local nums = {}
+            for _, v in ipairs({a1, a2, a3}) do
+                if type(v) == "number" then table.insert(nums, v) end
+            end
+            if #nums >= 2 then
+                remoteCurBag = nums[1]
+                if nums[2] >= nums[1] and nums[2] >= 10 then
+                    remoteMaxBag = nums[2]
+                end
+            elseif #nums == 1 then
+                remoteCurBag = nums[1]
+            else
+                remoteCurBag = remoteCurBag + 1
+            end
+            if remoteMaxBag > 0 and remoteCurBag >= remoteMaxBag then
+                remoteBagFull = true
+            end
+        end)
+    end
+
+    local function resetBagTracker()
+        remoteCurBag = 0
+        remoteBagFull = false
+        remoteMaxBag = LocalPlayer:GetAttribute("Elite") and 50 or 40
+        currentTarget = nil
+    end
+    if coinsStarted and coinsStarted:IsA("RemoteEvent") then coinsStarted.OnClientEvent:Connect(resetBagTracker) end
+    if roundStart and roundStart:IsA("RemoteEvent") then roundStart.OnClientEvent:Connect(resetBagTracker) end
+    if roundEnd and roundEnd:IsA("RemoteEvent") then roundEnd.OnClientEvent:Connect(resetBagTracker) end
+end)
+
+local HISTORY_FILE = "Kai_MM2_Visited_v4.json"
+local function loadVisited()
+    if type(readfile) == "function" and type(isfile) == "function" and isfile(HISTORY_FILE) then
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(HISTORY_FILE)) end)
+        if ok and type(data) == "table" and data.hour == os.date("!*t").hour and type(data.ids) == "table" then
+            for id, _ in pairs(data.ids) do visitedServers[id] = true end
+        end
+    end
+end
+local function saveVisited()
+    if type(writefile) == "function" then
+        pcall(function() writefile(HISTORY_FILE, HttpService:JSONEncode({ hour = os.date("!*t").hour, ids = visitedServers })) end)
+    end
+end
+loadVisited()
+
+-- Anti-Client-Kick
+if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+    pcall(function()
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", newcclosure and newcclosure(function(self, ...)
+            local m = getnamecallmethod()
+            if Config.AntiKick and not checkcaller() and self == LocalPlayer and (m == "Kick" or m == "kick") then
+                return nil
+            end
+            return oldNamecall(self, ...)
+        end) or function(self, ...)
+            local m = getnamecallmethod()
+            if Config.AntiKick and not checkcaller() and self == LocalPlayer and (m == "Kick" or m == "kick") then
+                return nil
+            end
+            return oldNamecall(self, ...)
+        end)
+    end)
+end
+
+-- واجهة WindUI
+local Window = WindUI:CreateWindow({
+    Title = "كاي · MM2 الذكي v4",
+    Icon = "crown",
+    Author = "أقصى سرعة آمنة + سحب مبكر",
+    Folder = "Kai_MM2_Hub_v4",
+    Size = UDim2.fromOffset(520, 355),
+    MinSize = Vector2.new(410, 290),
+    MaxSize = Vector2.new(780, 520),
+    Transparent = true,
+    Theme = "Dark",
+    Resizable = true,
+    SideBarWidth = 165,
+    HideSearchBar = false,
+    ScrollBarEnabled = true
+})
+
+pcall(function()
+    Window:Tag({ Title = "توربو آمن", Icon = "zap", Color = Color3.fromHex("#30ff6a"), Radius = 9 })
+    Window:EditOpenButton({
+        Title = "كاي",
+        Icon = "crown",
+        CornerRadius = UDim.new(0, 16),
+        StrokeThickness = 2,
+        Color = ColorSequence.new(Color3.fromHex("#FF0F7B"), Color3.fromHex("#8A1C4A")),
+        OnlyMobile = false,
+        Enabled = true,
+        Draggable = true
+    })
+end)
+
+local TabFarm   = Window:Tab({ Title = "التجميع السريع", Icon = "zap" })
+local TabGuard  = Window:Tab({ Title = "الحماية والأمان", Icon = "shield-check" })
+local TabServer = Window:Tab({ Title = "السيرفرات", Icon = "server" })
+local TabRole   = Window:Tab({ Title = "الأدوار والإضافات", Icon = "swords" })
+
+local function unwrapOption(val)
+    if type(val) == "table" then return tostring(val.Title or val[1] or "") end
+    return tostring(val or "")
+end
+
+local function getPlayerRole(plr)
+    local bp = plr:FindFirstChild("Backpack")
+    local ch = plr.Character
+    if (bp and bp:FindFirstChild("Knife")) or (ch and ch:FindFirstChild("Knife")) then return "قاتل"
+    elseif (bp and bp:FindFirstChild("Gun")) or (ch and ch:FindFirstChild("Gun")) then return "شريف" end
+    return "بريء"
+end
+
+local function getBagInfo()
+    local uiCur, uiMax, uiFull = 0, remoteMaxBag, false
+    pcall(function()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local mainGui = pg and pg:FindFirstChild("MainGUI")
+        local bags = mainGui and mainGui:FindFirstChild("CoinBags", true)
+        if not bags then return end
+        for _, desc in ipairs(bags:GetDescendants()) do
+            if desc:IsA("TextLabel") and desc.Visible then
+                local txt = desc.Text
+                if string.find(string.upper(txt), "FULL") or (desc.Name == "Full") then
+                    uiFull = true
+                end
+                local a, b = string.match(txt, "(%d+)%s*/%s*(%d+)")
+                if a and b then
+                    uiCur = math.max(uiCur, tonumber(a) or 0)
+                    uiMax = tonumber(b) or uiMax
+                elseif desc.Name == "Coins" or desc.Name == "Amount" then
+                    local n = tonumber(txt)
+                    if n and n > uiCur then uiCur = n end
+                end
+            end
+        end
+    end)
+    local cur = math.max(remoteCurBag, uiCur)
+    local mx = math.max(remoteMaxBag, uiMax)
+    local isFull = remoteBagFull or uiFull or (mx > 0 and cur >= mx)
+    return cur, mx, isFull
+end
+
+local function getRoundMapAndCoins()
+    local mapObj, container = nil, nil
+    for _, obj in ipairs(Workspace:GetChildren()) do
+        if obj:IsA("Model") or obj:IsA("Folder") then
+            local cc = obj:FindFirstChild("CoinContainer")
+            if cc then mapObj = obj; container = cc; break end
+        end
+    end
+    if not container then
+        container = Workspace:FindFirstChild("CoinContainer", true)
+        if container then mapObj = container.Parent end
+    end
+    return mapObj, container
+end
+
+local function isCoinValid(coin)
+    if not coin or not coin.Parent or not coin:IsA("BasePart") then return false end
+    if coin:GetAttribute("Collected") or coin:GetAttribute("Delete") or coin:GetAttribute("RoundEnd") then return false end
+    local visual = coin:FindFirstChild("CoinVisual")
+    if visual and visual:IsA("BasePart") then
+        if visual:GetAttribute("Collected") or visual:GetAttribute("Delete") or visual:GetAttribute("RoundEnd") then return false end
+        if visual.Transparency >= 0.99 then return false end
+    elseif coin.Transparency >= 0.99 then
+        return false
+    end
+    return true
+end
+
+local function getActiveBotRoots()
+    local bots = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr:GetAttribute("Alive") == true and plr.Character then
+            local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+            local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local spd = Vector2.new(hrp.AssemblyLinearVelocity.X, hrp.AssemblyLinearVelocity.Z).Magnitude
+                if hum.PlatformStand or spd > 21 or hrp.CFrame.UpVector.Y < 0.45 then
+                    table.insert(bots, hrp.Position)
+                end
+            end
+        end
+    end
+    return bots
+end
+
+-- مسار عنقودي فائق السرعة: يندفع نحو أقرب تجمّع عملات بلا أي استبعاد للقاتل
+local function getFastestClusterCoin(rootPos)
+    local _, container = getRoundMapAndCoins()
+    local botPositions = Config.AntiSteal and getActiveBotRoots() or {}
+    local coins = {}
+    local checked = {}
+
+    local function addCoin(item)
+        if isCoinValid(item) and not checked[item] then
+            checked[item] = true
+            table.insert(coins, item)
+        end
+    end
+    if container then
+        for _, item in ipairs(container:GetChildren()) do addCoin(item) end
+    end
+    for _, item in ipairs(CollectionService:GetTagged("ServerCoinPart")) do addCoin(item) end
+
+    local bestCoin, bestScore = nil, math.huge
+    for _, c in ipairs(coins) do
+        local myDist = (rootPos - c.Position).Magnitude
+        local score = myDist
+
+        -- أولوية قصوى لأقرب عملة تليها عملة قريبة (خط مستقيم متواصل)
+        local nearestNext = 999
+        for _, other in ipairs(coins) do
+            if other ~= c then
+                local nd = (other.Position - c.Position).Magnitude
+                if nd < nearestNext then nearestNext = nd end
+            end
+        end
+        if nearestNext < 999 then
+            score = score + nearestNext * 0.45
+        end
+
+        -- تجاهل العملة فقط لو الهكر المنافس على وشك لمسها (< 6.5 ستد) وأنت بعيد
+        for _, botPos in ipairs(botPositions) do
+            local bd = (botPos - c.Position).Magnitude
+            if bd < 6.5 and bd < myDist * 0.7 then
+                score = score + 110
+                break
+            end
+        end
+
+        if score < bestScore then
+            bestScore = score
+            bestCoin = c
+        end
+    end
+    return bestCoin
+end
+
+-- السيرفرات (مع دعم PlaceId الحالي + الجذر 142823291)
+local candidateQueue = {}
+local function queryPlaceServers(pid)
+    local list = {}
+    local cursor, pages = nil, 0
+    repeat
+        pages = pages + 1
+        local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100", pid)
+        if cursor then url = url .. "&cursor=" .. HttpService:UrlEncode(cursor) end
+        local data, code = fetchJson(url)
+        if code == 429 then
+            statusMsg = "انتظار 4 ثوانٍ (429)..."
+            task.wait(4)
+            data, code = fetchJson(url)
+        end
+        if not data or type(data.data) ~= "table" then break end
+        for _, srv in ipairs(data.data) do
+            local p = tonumber(srv.playing) or 99
+            local mx = tonumber(srv.maxPlayers) or 12
+            local sid = tostring(srv.id)
+            if p >= 1 and p < mx and not visitedServers[sid] then
+                table.insert(list, { id = sid, playing = p, max = mx, place = pid })
+            end
+        end
+        table.sort(list, function(a, b) return a.playing < b.playing end)
+        if #list > 0 and list[1].playing <= Config.MaxTargetPlayers then break end
+        cursor = (data.nextPageCursor and data.nextPageCursor ~= "" and data.nextPageCursor ~= "null") and data.nextPageCursor or nil
+        if cursor then task.wait(1.0) end
+    until not cursor or pages >= 3
+    return list
+end
+
+local function findAndJoinLowestServer()
+    if isSearching then return end
+    isSearching = true
+    statusMsg = "جاري البحث عن أقل سيرفر..."
+    WindUI:Notify({ Title = "الباحث الذكي", Content = "جاري البحث عن سيرفر فارغ...", Icon = "search", Duration = 3 })
+
+    candidateQueue = queryPlaceServers(PlaceId)
+    if #candidateQueue == 0 and PlaceId ~= MM2_ROOT_PLACE then
+        candidateQueue = queryPlaceServers(MM2_ROOT_PLACE)
+    end
+
+    if #candidateQueue == 0 then
+        visitedServers = { [game.JobId] = true }
+        saveVisited()
+        statusMsg = "لا يوجد سيرفر أفرغ الآن"
+        isSearching = false
+        return
+    end
+
+    local picked = table.remove(candidateQueue, 1)
+    visitedServers[picked.id] = true
+    saveVisited()
+    statusMsg = string.format("دخول سيرفر (%d/%d)...", picked.playing, picked.max)
+    pcall(function() TeleportService:TeleportToPlaceInstance(picked.place, picked.id, LocalPlayer) end)
+    task.delay(8, function() isSearching = false end)
+end
+
+TeleportService.TeleportInitFailed:Connect(function(_, teleportResult)
+    if isSearching and #candidateQueue > 0 then
+        local nextSrv = table.remove(candidateQueue, 1)
+        visitedServers[nextSrv.id] = true
+        saveVisited()
+        task.wait(1)
+        pcall(function() TeleportService:TeleportToPlaceInstance(nextSrv.place or PlaceId, nextSrv.id, LocalPlayer) end)
+    else
+        isSearching = false
+        statusMsg = "تعذر النقل: " .. tostring(teleportResult.Name)
+    end
+end)
+
+GuiService.ErrorMessageChanged:Connect(function()
+    if not Config.ServerLock then return end
+    local err = GuiService:GetErrorMessage()
+    if err and err ~= "" then
+        if string.find(string.lower(err), "banned") or string.find(string.lower(err), "kicked") then return end
+        task.wait(2)
+        pcall(function() TeleportService:TeleportToPlaceInstance(PlaceId, lockedJobId, LocalPlayer) end)
+    end
+end)
+
+LocalPlayer.Idled:Connect(function()
+    if not Config.AntiAFK then return end
+    pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new(0, 0)) end)
+end)
+
+-- واجهة التبويبات
+local StatsPara = TabFarm:Paragraph({ Title = "لوحة كاي المباشرة", Desc = "جاري الاتصال بالبيانات..." })
+local SecFarm = TabFarm:Section({ Title = "التجميع السريع الآمن (تلقائي 100%)", Opened = true })
+
+SecFarm:Toggle({
+    Title = "التجميع نائماً تحت الأرض",
+    Desc = "أقصى سرعة آمنة (25.0) + سحب مبكر (8.5 ستد) بلا توقف",
+    Value = Config.AutoFarm,
+    Callback = function(v) Config.AutoFarm = v end
+})
+SecFarm:Toggle({
+    Title = "الانتحار الفوري عند امتلاء الحقيبة",
+    Desc = "يفحص الحقيبة لحظياً من سيرفر اللعبة وينتحر فور 100%",
+    Value = Config.AutoResetFull,
+    Callback = function(v) Config.AutoResetFull = v end
+})
+SecFarm:Toggle({
+    Title = "توجيه عنقودي ذكي ضد الهكرية",
+    Desc = "يجمع أقرب تجمعات العملات ويتجنب فقط ما وصل له هكر قبلك",
+    Value = Config.AntiSteal,
+    Callback = function(v) Config.AntiSteal = v end
+})
+SecFarm:Dropdown({
+    Title = "وضعية النوم تحت الأرض",
+    Values = { "نائم على البطن (90)", "نائم على الظهر (-90)" },
+    Value = "نائم على البطن (90)",
+    Multi = false,
+    Callback = function(v)
+        Config.ProneAngle = string.find(unwrapOption(v), "-90") and -90 or 90
+    end
+})
+
+local SecShield = TabGuard:Section({ Title = "الحماية المضادة للكشف والطرد", Opened = true })
+SecShield:Toggle({ Title = "حماية Anti-Client-Kick", Value = Config.AntiKick, Callback = function(v) Config.AntiKick = v end })
+SecShield:Toggle({ Title = "منع القذف من الهكرية (Anti-Fling)", Value = Config.AntiFling, Callback = function(v) Config.AntiFling = v end })
+SecShield:Toggle({ Title = "الإنقاذ من الفراغ (Anti-Void)", Value = Config.AntiVoid, Callback = function(v) Config.AntiVoid = v end })
+SecShield:Toggle({ Title = "مانع طرد الخمول (Anti-AFK)", Value = Config.AntiAFK, Callback = function(v) Config.AntiAFK = v end })
+
+local SecSrv = TabServer:Section({ Title = "السيرفرات الفارغة والتثبيت", Opened = true })
+SecSrv:Toggle({ Title = "تثبيت السيرفر الحالي", Value = Config.ServerLock, Callback = function(v) Config.ServerLock = v; if v then lockedJobId = game.JobId end end })
+SecSrv:Toggle({ Title = "انتقال تلقائي لو السيرفر > 4 عند الدخول", Value = Config.AutoHopIfCrowded, Callback = function(v) Config.AutoHopIfCrowded = v end })
+SecSrv:Toggle({ Title = "هروب تلقائي من سيرفرات الهكرية (+2 بوت)", Value = Config.AntiBotServer, Callback = function(v) Config.AntiBotServer = v end })
+SecSrv:Slider({ Title = "أقصى لاعبي السيرفر الهدف", Step = 1, Value = { Min = 1, Max = 5, Default = Config.MaxTargetPlayers }, Callback = function(v) local n = tonumber(v); if n then Config.MaxTargetPlayers = n end end })
+SecSrv:Button({ Title = "دخول أقل سيرفر فارغ الآن", Icon = "arrow-right-circle", Callback = findAndJoinLowestServer })
+
+local SecRole = TabRole:Section({ Title = "إضافات الجولة والبطارية", Opened = true })
+SecRole:Toggle({ Title = "كشف القاتل والشريف (ESP)", Value = Config.RoleESP, Callback = function(v) Config.RoleESP = v end })
+SecRole:Toggle({ Title = "التقاط المسدس الساقط تلقائياً", Value = Config.AutoGrabGun, Callback = function(v) Config.AutoGrabGun = v end })
+SecRole:Toggle({ Title = "كـ قاتل: قتل البقية بعد الامتلاء", Value = Config.KillAllAfterFull, Callback = function(v) Config.KillAllAfterFull = v end })
+SecRole:Toggle({ Title = "توفير البطارية (تعطيل 3D)", Value = Config.BatterySaver, Callback = function(v) Config.BatterySaver = v; pcall(function() RunService:Set3dRenderingEnabled(not v) end) end })
+
+-- الفيزياء والحركة السريعة
+local function setUpright()
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if hum then
+        hum.PlatformStand = false
+        hum.AutoRotate = true
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+    end
+    if root then
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end
+    isLyingUnderground = false
+end
+
+RunService.Stepped:Connect(function()
+    local char = LocalPlayer.Character
+    if Config.AutoFarm and isLyingUnderground and char then
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") then part.CanCollide = false end
+        end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.PlatformStand = true
+            hum.AutoRotate = false
+            pcall(function() hum:ChangeState(Enum.HumanoidStateType.Physics) end)
+        end
+    end
+    if Config.AntiFling then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                local oRoot = plr.Character:FindFirstChild("HumanoidRootPart")
+                if oRoot and (oRoot.AssemblyLinearVelocity.Magnitude > 110 or oRoot.AssemblyAngularVelocity.Magnitude > 50) then
+                    for _, p in ipairs(plr.Character:GetDescendants()) do
+                        if p:IsA("BasePart") then p.CanCollide = false end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+RunService.Heartbeat:Connect(function(rawDt)
+    local dt = math.min(rawDt, 0.035)
+    local role = getPlayerRole(LocalPlayer)
+    local curBag, maxBag, bagFull = getBagInfo()
+
+    pcall(function()
+        StatsPara:SetDesc(string.format(
+            "اللاعبون: %d / 12   |   دورك: %s   |   الحقيبة: %d / %d\nالحالة: %s",
+            #Players:GetPlayers(), role, curBag, maxBag, statusMsg
+        ))
+    end)
+
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not char or not hum or not root or hum.Health <= 0 then
+        isLyingUnderground = false
+        return
+    end
+
+    if Config.AntiVoid and root.Position.Y < -65 then
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        local safeSpawn = Workspace:FindFirstChildWhichIsA("SpawnLocation", true)
+        root.CFrame = safeSpawn and (safeSpawn.CFrame + Vector3.new(0, 5, 0)) or CFrame.new(0, 15, 0)
+        return
+    end
+
+    if not Config.AutoFarm or isSearching then
+        if isLyingUnderground then setUpright() end
+        return
+    end
+
+    local isAlive = LocalPlayer:GetAttribute("Alive")
+    local mapObj = getRoundMapAndCoins()
+    if isAlive ~= true or not mapObj then
+        if isLyingUnderground then setUpright() end
+        remoteBagFull = false
+        statusMsg = "بانتظار بدء الجولة..."
+        return
+    end
+
+    if Config.AntiBotServer and os.clock() - lastBotCheckTick > 6 then
+        lastBotCheckTick = os.clock()
+        if #getActiveBotRoots() >= 2 then
+            statusMsg = "سيرفر مزدحم بالهكرية، جاري النقل..."
+            findAndJoinLowestServer()
+            return
+        end
+    end
+
+    if Config.AutoGrabGun and role == "بريء" then
+        local gunDrop = Workspace:FindFirstChild("GunDrop", true)
+        if gunDrop and gunDrop:IsA("BasePart") then
+            local savedCF = root.CFrame
+            root.CFrame = gunDrop.CFrame
+            task.wait(0.06)
+            root.CFrame = savedCF
+        end
+    end
+
+    -- الانتحار الفوري عند امتلاء الحقيبة 100%
+    if bagFull then
+        if Config.KillAllAfterFull and role == "قاتل" then
+            local knife = LocalPlayer.Backpack:FindFirstChild("Knife") or char:FindFirstChild("Knife")
+            if knife and knife.Parent == LocalPlayer.Backpack then hum:EquipTool(knife) end
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LocalPlayer and p:GetAttribute("Alive") == true and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
+                    root.CFrame = p.Character.HumanoidRootPart.CFrame * CFrame.new(0, 0, 2)
+                    pcall(function() if knife then knife:Activate() end end)
+                    task.wait(0.12)
+                end
+            end
+        end
+
+        if Config.AutoResetFull and os.clock() - lastResetTick > 5 then
+            lastResetTick = os.clock()
+            statusMsg = "اكتملت الحقيبة 100%! انتحار فوري..."
+            task.delay(0.12, function()
+                if LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid") then
+                    setUpright()
+                    LocalPlayer.Character:FindFirstChildOfClass("Humanoid").Health = 0
+                end
+            end)
+            return
+        end
+
+        isLyingUnderground = true
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = CFrame.new(root.Position.X, math.min(root.Position.Y, -14), root.Position.Z) * CFrame.Angles(math.rad(Config.ProneAngle), 0, 0)
+        statusMsg = "الحقيبة ممتلئة 100%! مختبئ تحت الأرض"
+        return
+    end
+
+    -- التجميع الفائق بأقصى سرعة آمنة وسحب مبكر
+    isLyingUnderground = true
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+    local lieRot = CFrame.Angles(math.rad(Config.ProneAngle), 0, 0)
+
+    if not currentTarget or not isCoinValid(currentTarget) then
+        currentTarget = getFastestClusterCoin(root.Position)
+    end
+
+    if currentTarget and isCoinValid(currentTarget) then
+        local cPos = currentTarget.Position
+        local targetPos = Vector3.new(cPos.X, cPos.Y - PRONE_DEPTH, cPos.Z)
+
+        local delta = targetPos - root.Position
+        local dist = delta.Magnitude
+        local step = math.min(dist, SAFE_TOP_SPEED * dt)
+        local nextPos = (dist > 0.05) and (root.Position + delta.Unit * step) or targetPos
+
+        root.CFrame = CFrame.new(nextPos) * lieRot
+
+        -- سحب مبكر بمجرّد الدخول ضمن 8.5 ستد لتجاوز سرعة المنافسين بدون طرد
+        if HAS_FIRETOUCH and (cPos - nextPos).Magnitude <= EARLY_TOUCH_RANGE then
+            pcall(function()
+                firetouchinterest(root, currentTarget, 0)
+                firetouchinterest(root, currentTarget, 1)
+            end)
+        end
+        statusMsg = string.format("سحب سريع (%d/%d) — %s", curBag, maxBag, currentTarget:GetAttribute("CoinID") or "Coin")
+    else
+        root.CFrame = CFrame.new(root.Position) * lieRot
+        statusMsg = "نائم تحت الأرض بانتظار عملات..."
+    end
+end)
+
+-- ESP
+task.spawn(function()
+    while task.wait(1) do
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                local hl = plr.Character:FindFirstChild("Kai_ESP_Highlight")
+                if Config.RoleESP and plr:GetAttribute("Alive") == true then
+                    local r = getPlayerRole(plr)
+                    if r == "قاتل" or r == "شريف" then
+                        if not hl then
+                            hl = Instance.new("Highlight")
+                            hl.Name = "Kai_ESP_Highlight"
+                            hl.Parent = plr.Character
+                        end
+                        hl.FillColor = (r == "قاتل") and Color3.fromRGB(235, 45, 45) or Color3.fromRGB(45, 130, 245)
+                        hl.FillTransparency = 0.5
+                    elseif hl then hl:Destroy() end
+                elseif hl then hl:Destroy() end
+            end
+        end
+    end
+end)
+
+task.spawn(function()
+    while task.wait(480) do
+        if Config.AntiAFK then pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new(0, 0)) end) end
+    end
+end)
+
+task.delay(2.5, function()
+    if Config.AutoHopIfCrowded and #Players:GetPlayers() > Config.CrowdedLimit then
+        findAndJoinLowestServer()
+    end
+end)
