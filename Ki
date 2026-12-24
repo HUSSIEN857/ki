@@ -1,4 +1,4 @@
--- كاي · MM2 الذكي v4.2 (2026) | سرعة ديناميكية (20 ← 22 عند القرب + هبوط نادر 18.8) + Anti-AFK رباعي + حماية كاملة
+-- كاي · MM2 الذكي v4.1 (2026) | سرعة ثابتة 18.5 + إصلاح الطرد الكامل
 -- ضعه في Auto-Execute في مشغّلك
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -15,9 +15,6 @@ local TeleportService = SafeService("TeleportService")
 local CollectionService = SafeService("CollectionService")
 local VirtualUser = SafeService("VirtualUser")
 local GuiService = SafeService("GuiService")
-
-local VirtualInputManager = nil
-pcall(function() VirtualInputManager = SafeService("VirtualInputManager") end)
 
 local LocalPlayer = Players.LocalPlayer
 local PlaceId = game.PlaceId
@@ -58,28 +55,27 @@ if type(WindUI.SetParent) == "function" and type(gethui) == "function" then
 end
 
 -- ===================== الإعدادات المثالية الثابتة =====================
-local PRONE_DEPTH = 3.6          -- عمق آمن ومستقر تحت الأرض
-local EARLY_TOUCH_RANGE = 5.2    -- مدى سحب مبكر آمن ضمن تسامح السيرفر
-local TOUCH_COOLDOWN = 0.28      -- منع سبام firetouchinterest على نفس العملة
-local RARE_DIP_SPEED = 18.8      -- السرعة النادرة المؤقتة لكسر نمط السرعة الثابتة
+local FIXED_SPEED = 18.5          -- سرعة ثابتة آمنة تماماً ضد طرد Invalid position في MM2
+local MAX_FRAME_STEP = 0.95       -- سقف أقصى للحركة في الفريم الواحد لمنع القفز عند اللاج
+local PRONE_DEPTH = 3.1           -- عمق آمن نائم تحت الأرض (مخفي وقريب للتلامس الشرعي)
+local SAFE_TOUCH_RANGE = 4.2      -- مدى آمن لـ firetouchinterest (لا يفعّل فحص المسافة)
+local TOUCH_COOLDOWN = 0.18       -- مهلة بين محاولات السحب لمنع إغراق اللمس
+local ROUND_SPAWN_DELAY = 0.65    -- مهلة استقرار عند بداية الجولة قبل بدء التزحلق
 
 local Config = {
-    AutoFarm = true,             -- التجميع السريع نائماً تحت الأرض
-    FarmSpeed = 20.0,            -- السرعة الأساسية الجديدة (20.0)
-    DynamicSpeed = true,         -- زيادة ديناميكية 20 -> 22 عند القرب + هبوط نادر 18.8
-    AutoResetFull = true,        -- انتحار فوري فور الامتلاء 100%
-    AntiSteal = true,            -- تجنّب فقط العملة التي وصلها هكر قبلك
-    ProneAngle = 90,             -- 90 نائم على البطن | -90 نائم على الظهر
+    AutoFarm = true,              -- التجميع الآمن نائماً تحت الأرض
+    AutoResetFull = true,         -- انتحار فوري فور الامتلاء 100%
+    AntiSteal = true,             -- تجنّب فقط العملة التي وصلها هكر قبلك
+    ProneAngle = 90,              -- 90 نائم على البطن | -90 نائم على الظهر
 
-    AntiKick = true,             -- منع الطرد المحلي + hookfunction
-    AutoReconnectOnKick = true,  -- انتقال تلقائي لسيرفر جديد لو طردك السيرفر
-    AntiAFK = true,              -- حماية رباعية الطبقات 24/7
-    AntiFling = true,            -- منع القذف من الهكرية
-    AntiVoid = true,             -- إنقاذ من الفراغ
+    AntiKick = true,              -- منع الطرد المحلي hookmetamethod
+    AntiAFK = true,               -- مانع الخمول
+    AntiFling = true,             -- منع القذف من الهكرية
+    AntiVoid = true,              -- إنقاذ من الفراغ
 
-    ServerLock = true,           -- تثبيت السيرفر الفارغ
-    AutoHopIfCrowded = true,     -- انتقال تلقائي عند الدخول لسيرفر > 4 لاعبين
-    AntiBotServer = false,       -- هروب لو وجد +2 بوتات هكرية بالسيرفر
+    ServerLock = true,            -- تثبيت السيرفر الفارغ
+    AutoHopIfCrowded = true,      -- انتقال تلقائي عند الدخول لسيرفر > 4 لاعبين
+    AntiBotServer = false,        -- هروب لو وجد +2 بوتات هكرية بالسيرفر
     MaxTargetPlayers = 3,
     CrowdedLimit = 4,
 
@@ -91,84 +87,24 @@ local Config = {
 
 local isSearching = false
 local isLyingUnderground = false
-local isGrabbingGun = false
-local isKillingAll = false
-local isResetting = false
 local currentTarget = nil
+local arrivedAtTargetTick = 0
+local stuckCoins = {}
+local wasInRound = false
+local roundReadyAt = 0
+local lastTouchTick = 0
+local lastTouchCoin = nil
+local lastKillTick = 0
 local lockedJobId = game.JobId
 local visitedServers = { [game.JobId] = true }
-local touchedCoins = {}
 local lastResetTick = 0
 local lastBotCheckTick = 0
-local statusMsg = "جاهز — سرعة ديناميكية (20 → 22 + 18.8 نادر)"
-
--- متغيرات السرعة الديناميكية
-local currentDynSpeed = Config.FarmSpeed
-local rareDipUntil = 0
-local nextDipCheck = os.clock() + 18
-
-local function getEffectiveFarmSpeed(dist, dt)
-    if not Config.DynamicSpeed then
-        currentDynSpeed = Config.FarmSpeed
-        return Config.FarmSpeed, false
-    end
-
-    local now = os.clock()
-    if now >= nextDipCheck then
-        nextDipCheck = now + math.random(5, 8)
-        if now >= rareDipUntil and math.random() < 0.14 then
-            rareDipUntil = now + (math.random(8, 12) * 0.1) -- 0.8 إلى 1.2 ثانية نادرة
-        end
-    end
-
-    local inRareDip = (now < rareDipUntil)
-    local targetSpeed = Config.FarmSpeed
-
-    if inRareDip then
-        targetSpeed = RARE_DIP_SPEED
-    elseif dist and dist <= 10 then
-        local closeness = math.clamp(1 - (dist / 10), 0, 1)
-        targetSpeed = Config.FarmSpeed + (2.0 * closeness) -- يرتفع بسلاسة من 20.0 إلى 22.0 عند القرب
-    end
-
-    currentDynSpeed = currentDynSpeed + (targetSpeed - currentDynSpeed) * math.min(1, dt * 10)
-    return currentDynSpeed, inRareDip
-end
-
--- كاش أجزاء اللاعب لتحسين الأداء ومنع تقطيع الفريمات
-local myCharParts = {}
-local function cacheCharacterParts(char)
-    table.clear(myCharParts)
-    if not char then return end
-    for _, p in ipairs(char:GetDescendants()) do
-        if p:IsA("BasePart") then table.insert(myCharParts, p) end
-    end
-    char.DescendantAdded:Connect(function(d)
-        if d:IsA("BasePart") then table.insert(myCharParts, d) end
-    end)
-end
-if LocalPlayer.Character then cacheCharacterParts(LocalPlayer.Character) end
+local statusMsg = "جاهز — سرعة ثابتة آمنة (18.5)"
 
 -- تتبّع الحقيبة من ريموت اللعبة الحقيقي CoinCollected
 local remoteCurBag = 0
 local remoteMaxBag = LocalPlayer:GetAttribute("Elite") and 50 or 40
 local remoteBagFull = false
-
-local function resetBagTracker()
-    remoteCurBag = 0
-    remoteBagFull = false
-    remoteMaxBag = LocalPlayer:GetAttribute("Elite") and 50 or 40
-    currentTarget = nil
-    isGrabbingGun = false
-    isKillingAll = false
-    isResetting = false
-    table.clear(touchedCoins)
-end
-
-LocalPlayer.CharacterAdded:Connect(function(newChar)
-    cacheCharacterParts(newChar)
-    resetBagTracker()
-end)
 
 pcall(function()
     local gameplay = ReplicatedStorage:WaitForChild("Remotes", 5):WaitForChild("Gameplay", 5)
@@ -178,10 +114,9 @@ pcall(function()
     local roundEnd = gameplay and gameplay:FindFirstChild("RoundEndFade")
 
     if coinCollected and coinCollected:IsA("RemoteEvent") then
-        coinCollected.OnClientEvent:Connect(function(...)
-            local args = { ... }
+        coinCollected.OnClientEvent:Connect(function(a1, a2, a3)
             local nums = {}
-            for _, v in ipairs(args) do
+            for _, v in ipairs({a1, a2, a3}) do
                 if type(v) == "number" then table.insert(nums, v) end
             end
             if #nums >= 2 then
@@ -200,9 +135,26 @@ pcall(function()
         end)
     end
 
+    local function resetBagTracker()
+        remoteCurBag = 0
+        remoteBagFull = false
+        remoteMaxBag = LocalPlayer:GetAttribute("Elite") and 50 or 40
+        currentTarget = nil
+        arrivedAtTargetTick = 0
+        stuckCoins = {}
+    end
     if coinsStarted and coinsStarted:IsA("RemoteEvent") then coinsStarted.OnClientEvent:Connect(resetBagTracker) end
     if roundStart and roundStart:IsA("RemoteEvent") then roundStart.OnClientEvent:Connect(resetBagTracker) end
     if roundEnd and roundEnd:IsA("RemoteEvent") then roundEnd.OnClientEvent:Connect(resetBagTracker) end
+end)
+
+LocalPlayer.CharacterAdded:Connect(function()
+    isLyingUnderground = false
+    currentTarget = nil
+    arrivedAtTargetTick = 0
+    lastTouchCoin = nil
+    stuckCoins = {}
+    roundReadyAt = os.clock() + ROUND_SPAWN_DELAY
 end)
 
 local HISTORY_FILE = "Kai_MM2_Visited_v4.json"
@@ -221,83 +173,28 @@ local function saveVisited()
 end
 loadVisited()
 
--- مانع الطرد المحلي المزدوج (hookmetamethod + hookfunction)
-local hasCheckCaller = (type(checkcaller) == "function")
+-- Anti-Client-Kick
 if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
     pcall(function()
         local oldNamecall
         local hookFn = function(self, ...)
-            local callerOk = hasCheckCaller and checkcaller() or false
             local m = getnamecallmethod()
-            if Config.AntiKick and not callerOk and self == LocalPlayer and (m == "Kick" or m == "kick") then
+            if Config.AntiKick and not checkcaller() and self == LocalPlayer and (m == "Kick" or m == "kick") then
                 return nil
             end
             return oldNamecall(self, ...)
         end
-        oldNamecall = hookmetamethod(game, "__namecall", (type(newcclosure) == "function") and newcclosure(hookFn) or hookFn)
+        oldNamecall = hookmetamethod(game, "__namecall", newcclosure and newcclosure(hookFn) or hookFn)
     end)
 end
-if type(hookfunction) == "function" and type(LocalPlayer.Kick) == "function" then
-    pcall(function()
-        local oldKick
-        local kickHook = function(self, ...)
-            local callerOk = hasCheckCaller and checkcaller() or false
-            if Config.AntiKick and not callerOk and self == LocalPlayer then
-                return nil
-            end
-            return oldKick(self, ...)
-        end
-        oldKick = hookfunction(LocalPlayer.Kick, (type(newcclosure) == "function") and newcclosure(kickHook) or kickHook)
-    end)
-end
-
--- أقوى نظام Anti-AFK (4 طبقات متزامنة)
-local function disableIdledConnections()
-    if not Config.AntiAFK then return end
-    local getConns = getconnections or get_signal_cons
-    if type(getConns) == "function" then
-        pcall(function()
-            for _, conn in ipairs(getConns(LocalPlayer.Idled)) do
-                if type(conn.Disable) == "function" then pcall(function() conn:Disable() end)
-                elseif type(conn.Disconnect) == "function" then pcall(function() conn:Disconnect() end) end
-            end
-        end)
-    end
-end
-
-local function pulseRealActivity()
-    if not Config.AntiAFK then return end
-    if VirtualInputManager then
-        pcall(function()
-            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.RightControl, false, game)
-            task.wait(0.05)
-            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.RightControl, false, game)
-        end)
-    end
-    pcall(function()
-        local cam = Workspace.CurrentCamera
-        local cf = cam and cam.CFrame or CFrame.new()
-        VirtualUser:CaptureController()
-        VirtualUser:Button2Down(Vector2.new(0, 0), cf)
-        task.wait(0.05)
-        VirtualUser:Button2Up(Vector2.new(0, 0), cf)
-    end)
-end
-
-disableIdledConnections()
-LocalPlayer.Idled:Connect(function()
-    if not Config.AntiAFK then return end
-    disableIdledConnections()
-    task.spawn(pulseRealActivity)
-end)
 
 -- واجهة WindUI
 local Window = WindUI:CreateWindow({
-    Title = "كاي · MM2 الذكي v4.2",
+    Title = "كاي · MM2 الذكي v4.1",
     Icon = "crown",
-    Author = "ديناميكي (20 → 22 + 18.8) + Anti-AFK رباعي",
+    Author = "سرعة ثابتة 18.5 + حماية ضد الطرد",
     Folder = "Kai_MM2_Hub_v4",
-    Size = UDim2.fromOffset(520, 380),
+    Size = UDim2.fromOffset(520, 355),
     MinSize = Vector2.new(410, 290),
     MaxSize = Vector2.new(780, 520),
     Transparent = true,
@@ -309,11 +206,11 @@ local Window = WindUI:CreateWindow({
 })
 
 pcall(function()
-    Window:Tag({ Title = "v4.2 ديناميكي", Icon = "zap", Color = Color3.fromHex("#30ff6a"), Radius = 9 })
+    Window:Tag({ Title = "18.5 ثابت", Icon = "shield-check", Color = Color3.fromHex("#30ff6a"), Radius = 9 })
     Window:EditOpenButton({
         Title = "كاي",
         Icon = "crown",
-        CornerRadius = UDim2.new(0, 16),
+        CornerRadius = UDim.new(0, 16),
         StrokeThickness = 2,
         Color = ColorSequence.new(Color3.fromHex("#FF0F7B"), Color3.fromHex("#8A1C4A")),
         OnlyMobile = false,
@@ -328,12 +225,8 @@ local TabServer = Window:Tab({ Title = "السيرفرات", Icon = "server" })
 local TabRole   = Window:Tab({ Title = "الأدوار والإضافات", Icon = "swords" })
 
 local function unwrapOption(val)
-    if type(val) == "table" then return tostring(val.Title or val.Value or val[1] or "") end
+    if type(val) == "table" then return tostring(val.Title or val[1] or "") end
     return tostring(val or "")
-end
-local function unwrapNumber(val)
-    if type(val) == "table" then return tonumber(val.Value or val.Default or val[1]) end
-    return tonumber(val)
 end
 
 local function getPlayerRole(plr)
@@ -344,33 +237,24 @@ local function getPlayerRole(plr)
     return "بريء"
 end
 
-local function isGuiReallyVisible(gui)
-    local cur = gui
-    while cur and cur:IsA("GuiBase2d") do
-        if cur:IsA("GuiObject") and not cur.Visible then return false end
-        cur = cur.Parent
-    end
-    return true
-end
-
 local function getBagInfo()
     local uiCur, uiMax, uiFull = 0, remoteMaxBag, false
     pcall(function()
         local pg = LocalPlayer:FindFirstChild("PlayerGui")
         local mainGui = pg and pg:FindFirstChild("MainGUI")
         local bags = mainGui and mainGui:FindFirstChild("CoinBags", true)
-        if not bags or not isGuiReallyVisible(bags) then return end
+        if not bags then return end
         for _, desc in ipairs(bags:GetDescendants()) do
-            if desc:IsA("TextLabel") and isGuiReallyVisible(desc) then
-                local txt = desc.Text or ""
-                if string.find(string.upper(txt), "FULL") or (desc.Name == "Full" and txt ~= "") then
+            if desc:IsA("TextLabel") and desc.Visible then
+                local txt = desc.Text
+                if string.find(string.upper(txt), "FULL") or (desc.Name == "Full") then
                     uiFull = true
                 end
                 local a, b = string.match(txt, "(%d+)%s*/%s*(%d+)")
                 if a and b then
                     uiCur = math.max(uiCur, tonumber(a) or 0)
                     uiMax = tonumber(b) or uiMax
-                elseif (desc.Name == "Coins" or desc.Name == "Amount") then
+                elseif desc.Name == "Coins" or desc.Name == "Amount" then
                     local n = tonumber(txt)
                     if n and n > uiCur then uiCur = n end
                 end
@@ -400,6 +284,11 @@ end
 
 local function isCoinValid(coin)
     if not coin or not coin.Parent or not coin:IsA("BasePart") then return false end
+    local banUntil = stuckCoins[coin]
+    if banUntil then
+        if os.clock() < banUntil then return false end
+        stuckCoins[coin] = nil
+    end
     if coin:GetAttribute("Collected") or coin:GetAttribute("Delete") or coin:GetAttribute("RoundEnd") then return false end
     local visual = coin:FindFirstChild("CoinVisual")
     if visual and visual:IsA("BasePart") then
@@ -428,19 +317,17 @@ local function getActiveBotRoots()
     return bots
 end
 
-local function getFastestClusterCoin(rootPos, skipCoin)
+-- مسار عنقودي ذكي نحو أقرب تجمّع عملات
+local function getFastestClusterCoin(rootPos)
     local _, container = getRoundMapAndCoins()
     local botPositions = Config.AntiSteal and getActiveBotRoots() or {}
     local coins = {}
     local checked = {}
-    local now = os.clock()
 
     local function addCoin(item)
-        if item ~= skipCoin and isCoinValid(item) and not checked[item] then
-            if not touchedCoins[item] or (now - touchedCoins[item]) > 0.6 then
-                checked[item] = true
-                table.insert(coins, item)
-            end
+        if isCoinValid(item) and not checked[item] then
+            checked[item] = true
+            table.insert(coins, item)
         end
     end
     if container then
@@ -480,7 +367,7 @@ local function getFastestClusterCoin(rootPos, skipCoin)
     return bestCoin
 end
 
--- السيرفرات
+-- السيرفرات (مع دعم PlaceId الحالي + الجذر 142823291)
 local candidateQueue = {}
 local function queryPlaceServers(pid)
     local list = {}
@@ -508,7 +395,7 @@ local function queryPlaceServers(pid)
         if #list > 0 and list[1].playing <= Config.MaxTargetPlayers then break end
         cursor = (data.nextPageCursor and data.nextPageCursor ~= "" and data.nextPageCursor ~= "null") and data.nextPageCursor or nil
         if cursor then task.wait(1.0) end
-    until not cursor or pages >= 5
+    until not cursor or pages >= 3
     return list
 end
 
@@ -516,7 +403,7 @@ local function findAndJoinLowestServer()
     if isSearching then return end
     isSearching = true
     statusMsg = "جاري البحث عن أقل سيرفر..."
-    pcall(function() WindUI:Notify({ Title = "الباحث الذكي", Content = "جاري البحث عن سيرفر فارغ...", Icon = "search", Duration = 3 }) end)
+    WindUI:Notify({ Title = "الباحث الذكي", Content = "جاري البحث عن سيرفر فارغ...", Icon = "search", Duration = 3 })
 
     candidateQueue = queryPlaceServers(PlaceId)
     if #candidateQueue == 0 and PlaceId ~= MM2_ROOT_PLACE then
@@ -544,7 +431,7 @@ TeleportService.TeleportInitFailed:Connect(function(_, teleportResult)
         local nextSrv = table.remove(candidateQueue, 1)
         visitedServers[nextSrv.id] = true
         saveVisited()
-        task.wait(1.2)
+        task.wait(1)
         pcall(function() TeleportService:TeleportToPlaceInstance(nextSrv.place or PlaceId, nextSrv.id, LocalPlayer) end)
     else
         isSearching = false
@@ -553,51 +440,36 @@ TeleportService.TeleportInitFailed:Connect(function(_, teleportResult)
 end)
 
 GuiService.ErrorMessageChanged:Connect(function()
+    if not Config.ServerLock then return end
     local err = GuiService:GetErrorMessage()
-    if not err or err == "" then return end
-    local low = string.lower(err)
-    if string.find(low, "banned") then return end
-
-    if Config.AutoReconnectOnKick and (string.find(low, "kicked") or string.find(low, "disconnected") or string.find(low, "267") or string.find(low, "277")) then
-        task.wait(2.5)
-        findAndJoinLowestServer()
-        return
-    end
-
-    if Config.ServerLock and not isSearching then
+    if err and err ~= "" then
+        local low = string.lower(err)
+        if string.find(low, "banned") or string.find(low, "kicked") or string.find(low, "invalid") or string.find(low, "267") then
+            return
+        end
         task.wait(2)
         pcall(function() TeleportService:TeleportToPlaceInstance(PlaceId, lockedJobId, LocalPlayer) end)
     end
 end)
 
+LocalPlayer.Idled:Connect(function()
+    if not Config.AntiAFK then return end
+    pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new(0, 0)) end)
+end)
+
 -- واجهة التبويبات
 local StatsPara = TabFarm:Paragraph({ Title = "لوحة كاي المباشرة", Desc = "جاري الاتصال بالبيانات..." })
-local SecFarm = TabFarm:Section({ Title = "التجميع السريع الديناميكي", Opened = true })
+local SecFarm = TabFarm:Section({ Title = "التجميع الآمن (سرعة ثابتة 18.5)", Opened = true })
 
 SecFarm:Toggle({
     Title = "التجميع نائماً تحت الأرض",
-    Desc = "سرعة 20 أساسية مع اندفاع قريب إلى 22",
+    Desc = "سرعة ثابتة مضمونة (18.5) + سحب قريب آمن بلا طرد",
     Value = Config.AutoFarm,
     Callback = function(v) Config.AutoFarm = v end
 })
 SecFarm:Toggle({
-    Title = "السرعة الديناميكية الذكية (20 ↔ 22 + 18.8 نادر)",
-    Desc = "يزيد إلى 22 عند الاقتراب من العملة ويهبط نادرًا لـ 18.8 للتمويه",
-    Value = Config.DynamicSpeed,
-    Callback = function(v) Config.DynamicSpeed = v end
-})
-SecFarm:Slider({
-    Title = "السرعة الأساسية",
-    Step = 0.5,
-    Value = { Min = 15, Max = 22, Default = Config.FarmSpeed },
-    Callback = function(v)
-        local n = unwrapNumber(v)
-        if n then Config.FarmSpeed = n end
-    end
-})
-SecFarm:Toggle({
     Title = "الانتحار الفوري عند امتلاء الحقيبة",
-    Desc = "يفحص الحقيبة بأمان وينتحر فور الامتلاء 100%",
+    Desc = "يفحص الحقيبة لحظياً من سيرفر اللعبة وينتحر فور 100%",
     Value = Config.AutoResetFull,
     Callback = function(v) Config.AutoResetFull = v end
 })
@@ -617,45 +489,35 @@ SecFarm:Dropdown({
     end
 })
 
-local SecShield = TabGuard:Section({ Title = "الحماية المضادة للطرد والخمول", Opened = true })
-SecShield:Toggle({ Title = "مانع الطرد المحلي (Anti-Client-Kick)", Value = Config.AntiKick, Callback = function(v) Config.AntiKick = v end })
-SecShield:Toggle({ Title = "الرجوع التلقائي لسيرفر جديد لو طردك السيرفر", Value = Config.AutoReconnectOnKick, Callback = function(v) Config.AutoReconnectOnKick = v end })
-SecShield:Toggle({ Title = "Anti-AFK رباعي الطبقات (24/7)", Value = Config.AntiAFK, Callback = function(v) Config.AntiAFK = v; if v then disableIdledConnections() end end })
+local SecShield = TabGuard:Section({ Title = "الحماية المضادة للكشف والطرد", Opened = true })
+SecShield:Toggle({ Title = "حماية Anti-Client-Kick", Value = Config.AntiKick, Callback = function(v) Config.AntiKick = v end })
 SecShield:Toggle({ Title = "منع القذف من الهكرية (Anti-Fling)", Value = Config.AntiFling, Callback = function(v) Config.AntiFling = v end })
 SecShield:Toggle({ Title = "الإنقاذ من الفراغ (Anti-Void)", Value = Config.AntiVoid, Callback = function(v) Config.AntiVoid = v end })
+SecShield:Toggle({ Title = "مانع طرد الخمول (Anti-AFK)", Value = Config.AntiAFK, Callback = function(v) Config.AntiAFK = v end })
 
 local SecSrv = TabServer:Section({ Title = "السيرفرات الفارغة والتثبيت", Opened = true })
 SecSrv:Toggle({ Title = "تثبيت السيرفر الحالي", Value = Config.ServerLock, Callback = function(v) Config.ServerLock = v; if v then lockedJobId = game.JobId end end })
 SecSrv:Toggle({ Title = "انتقال تلقائي لو السيرفر > 4 عند الدخول", Value = Config.AutoHopIfCrowded, Callback = function(v) Config.AutoHopIfCrowded = v end })
 SecSrv:Toggle({ Title = "هروب تلقائي من سيرفرات الهكرية (+2 بوت)", Value = Config.AntiBotServer, Callback = function(v) Config.AntiBotServer = v end })
-SecSrv:Slider({
-    Title = "أقصى لاعبي السيرفر الهدف",
-    Step = 1,
-    Value = { Min = 1, Max = 5, Default = Config.MaxTargetPlayers },
-    Callback = function(v)
-        local n = unwrapNumber(v)
-        if n then Config.MaxTargetPlayers = n end
-    end
-})
+SecSrv:Slider({ Title = "أقصى لاعبي السيرفر الهدف", Step = 1, Value = { Min = 1, Max = 5, Default = Config.MaxTargetPlayers }, Callback = function(v) local n = tonumber(v); if n then Config.MaxTargetPlayers = n end end })
 SecSrv:Button({ Title = "دخول أقل سيرفر فارغ الآن", Icon = "arrow-right-circle", Callback = findAndJoinLowestServer })
 
 local SecRole = TabRole:Section({ Title = "إضافات الجولة والبطارية", Opened = true })
 SecRole:Toggle({ Title = "كشف القاتل والشريف (ESP)", Value = Config.RoleESP, Callback = function(v) Config.RoleESP = v end })
-SecRole:Toggle({ Title = "التقاط المسدس الساقط تلقائياً (آمن)", Value = Config.AutoGrabGun, Callback = function(v) Config.AutoGrabGun = v end })
+SecRole:Toggle({ Title = "التقاط المسدس الساقط تلقائياً", Value = Config.AutoGrabGun, Callback = function(v) Config.AutoGrabGun = v end })
 SecRole:Toggle({ Title = "كـ قاتل: قتل البقية بعد الامتلاء", Value = Config.KillAllAfterFull, Callback = function(v) Config.KillAllAfterFull = v end })
 SecRole:Toggle({ Title = "توفير البطارية (تعطيل 3D)", Value = Config.BatterySaver, Callback = function(v) Config.BatterySaver = v; pcall(function() RunService:Set3dRenderingEnabled(not v) end) end })
 
--- الفيزياء والحركة السريعة الديناميكية
+-- دوال الحركة الآمنة والثابتة
 local function setUpright()
     local char = LocalPlayer.Character
-    if not char then return end
+    if not char then isLyingUnderground = false; return end
+    for _, name in ipairs({"Head", "Torso", "UpperTorso", "LowerTorso"}) do
+        local p = char:FindFirstChild(name)
+        if p and p:IsA("BasePart") then p.CanCollide = true end
+    end
     local hum = char:FindFirstChildOfClass("Humanoid")
     local root = char:FindFirstChild("HumanoidRootPart")
-    for _, part in ipairs(myCharParts) do
-        if part and part.Parent and (part == root or part.Name == "Torso" or part.Name == "UpperTorso" or part.Name == "LowerTorso" or part.Name == "Head") then
-            part.CanCollide = true
-        end
-    end
     if hum then
         hum.PlatformStand = false
         hum.AutoRotate = true
@@ -668,17 +530,65 @@ local function setUpright()
     isLyingUnderground = false
 end
 
+local function moveRootSmoothly(root, targetPos, dt, rot)
+    local delta = targetPos - root.Position
+    local dist = delta.Magnitude
+    local maxStep = math.min(FIXED_SPEED * dt, MAX_FRAME_STEP)
+    local nextPos
+    if dist > 0.05 then
+        local step = math.min(dist, maxStep)
+        nextPos = root.Position + delta.Unit * step
+    else
+        nextPos = targetPos
+    end
+    root.CFrame = CFrame.new(nextPos) * rot
+    return nextPos
+end
+
+local function tryTouchPart(root, targetPart, currentPos)
+    if not HAS_FIRETOUCH or not targetPart then return end
+    local now = os.clock()
+    if targetPart == lastTouchCoin and (now - lastTouchTick) < TOUCH_COOLDOWN then
+        return
+    end
+    local tPos = targetPart.Position
+    local dist3D = (tPos - currentPos).Magnitude
+    local distXZ = Vector2.new(tPos.X - currentPos.X, tPos.Z - currentPos.Z).Magnitude
+    if dist3D <= SAFE_TOUCH_RANGE and distXZ <= 2.4 then
+        lastTouchTick = now
+        lastTouchCoin = targetPart
+        local touchObj = targetPart
+        if not targetPart:FindFirstChildOfClass("TouchTransmitter") then
+            local vis = targetPart:FindFirstChild("CoinVisual")
+            if vis and vis:IsA("BasePart") and vis:FindFirstChildOfClass("TouchTransmitter") then
+                touchObj = vis
+            end
+        end
+        pcall(function()
+            firetouchinterest(root, touchObj, 0)
+            firetouchinterest(root, touchObj, 1)
+        end)
+    end
+end
+
 RunService.Stepped:Connect(function()
     local char = LocalPlayer.Character
     if Config.AutoFarm and isLyingUnderground and char then
-        for _, part in ipairs(myCharParts) do
-            if part and part.Parent then part.CanCollide = false end
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") then part.CanCollide = false end
+        end
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if root then
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
         end
         local hum = char:FindFirstChildOfClass("Humanoid")
         if hum then
             hum.PlatformStand = true
             hum.AutoRotate = false
-            pcall(function() hum:ChangeState(Enum.HumanoidStateType.Physics) end)
+            if hum:GetState() ~= Enum.HumanoidStateType.Physics then
+                pcall(function() hum:ChangeState(Enum.HumanoidStateType.Physics) end)
+            end
         end
     end
     if Config.AntiFling then
@@ -686,7 +596,7 @@ RunService.Stepped:Connect(function()
             if plr ~= LocalPlayer and plr.Character then
                 local oRoot = plr.Character:FindFirstChild("HumanoidRootPart")
                 if oRoot and (oRoot.AssemblyLinearVelocity.Magnitude > 110 or oRoot.AssemblyAngularVelocity.Magnitude > 50) then
-                    for _, p in ipairs(plr.Character:GetChildren()) do
+                    for _, p in ipairs(plr.Character:GetDescendants()) do
                         if p:IsA("BasePart") then p.CanCollide = false end
                     end
                 end
@@ -696,14 +606,14 @@ RunService.Stepped:Connect(function()
 end)
 
 RunService.Heartbeat:Connect(function(rawDt)
-    local dt = math.min(rawDt, 0.035)
+    local dt = math.clamp(rawDt, 0.001, 0.045)
     local role = getPlayerRole(LocalPlayer)
     local curBag, maxBag, bagFull = getBagInfo()
 
     pcall(function()
         StatsPara:SetDesc(string.format(
-            "اللاعبون: %d / 12   |   دورك: %s   |   الحقيبة: %d / %d\nالحالة: %s",
-            #Players:GetPlayers(), role, curBag, maxBag, statusMsg
+            "اللاعبون: %d / 12   |   دورك: %s   |   الحقيبة: %d / %d   |   السرعة: %.1f\nالحالة: %s",
+            #Players:GetPlayers(), role, curBag, maxBag, FIXED_SPEED, statusMsg
         ))
     end)
 
@@ -712,10 +622,11 @@ RunService.Heartbeat:Connect(function(rawDt)
     local root = char and char:FindFirstChild("HumanoidRootPart")
     if not char or not hum or not root or hum.Health <= 0 then
         isLyingUnderground = false
+        wasInRound = false
         return
     end
 
-    if Config.AntiVoid and root.Position.Y < -65 then
+    if Config.AntiVoid and root.Position.Y < -120 then
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
         local safeSpawn = Workspace:FindFirstChildWhichIsA("SpawnLocation", true)
@@ -731,9 +642,28 @@ RunService.Heartbeat:Connect(function(rawDt)
     local isAlive = LocalPlayer:GetAttribute("Alive")
     local mapObj = getRoundMapAndCoins()
     if isAlive ~= true or not mapObj then
+        wasInRound = false
+        roundReadyAt = 0
+        currentTarget = nil
+        arrivedAtTargetTick = 0
         if isLyingUnderground then setUpright() end
-        if remoteBagFull or remoteCurBag > 0 then resetBagTracker() end
+        remoteBagFull = false
         statusMsg = "بانتظار بدء الجولة..."
+        return
+    end
+
+    if not wasInRound then
+        wasInRound = true
+        roundReadyAt = os.clock() + ROUND_SPAWN_DELAY
+        currentTarget = nil
+        arrivedAtTargetTick = 0
+        if isLyingUnderground then setUpright() end
+        statusMsg = "استقرار بداية الجولة..."
+        return
+    end
+
+    if os.clock() < roundReadyAt then
+        statusMsg = "استقرار بداية الجولة..."
         return
     end
 
@@ -746,133 +676,113 @@ RunService.Heartbeat:Connect(function(rawDt)
         end
     end
 
-    if Config.AutoGrabGun and not isGrabbingGun and role == "بريء" then
+    local lieRot = CFrame.Angles(math.rad(Config.ProneAngle), 0, 0)
+
+    -- التقاط المسدس بسلاسة بسرعة 18.5 بدون انتقال مفاجئ
+    if Config.AutoGrabGun and role == "بريء" then
         local gunDrop = Workspace:FindFirstChild("GunDrop", true)
         if gunDrop and gunDrop:IsA("BasePart") then
-            if HAS_FIRETOUCH and (gunDrop.Position - root.Position).Magnitude <= 8 then
-                isGrabbingGun = true
-                pcall(function()
-                    firetouchinterest(root, gunDrop, 0)
-                    firetouchinterest(root, gunDrop, 1)
-                end)
-                task.delay(0.4, function() isGrabbingGun = false end)
-            else
-                isGrabbingGun = true
-                task.spawn(function()
-                    local savedCF = root.CFrame
-                    local start = os.clock()
-                    while Config.AutoGrabGun and gunDrop and gunDrop.Parent and (os.clock() - start) < 4 do
-                        local delta = gunDrop.Position - root.Position
-                        if delta.Magnitude <= 3 then
-                            if HAS_FIRETOUCH then
-                                pcall(function()
-                                    firetouchinterest(root, gunDrop, 0)
-                                    firetouchinterest(root, gunDrop, 1)
-                                end)
-                            end
-                            break
+            isLyingUnderground = true
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+            local gunTarget = Vector3.new(gunDrop.Position.X, gunDrop.Position.Y - PRONE_DEPTH, gunDrop.Position.Z)
+            local nextPos = moveRootSmoothly(root, gunTarget, dt, lieRot)
+            tryTouchPart(root, gunDrop, nextPos)
+            statusMsg = "توجه آمن لالتقاط المسدس..."
+            return
+        end
+    end
+
+    -- عند امتلاء الحقيبة 100%
+    if bagFull then
+        if Config.KillAllAfterFull and role == "قاتل" then
+            local knife = LocalPlayer.Backpack:FindFirstChild("Knife") or char:FindFirstChild("Knife")
+            if knife and knife.Parent == LocalPlayer.Backpack then hum:EquipTool(knife) end
+            local nearestVictim, minVDist = nil, math.huge
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LocalPlayer and p:GetAttribute("Alive") == true and p.Character then
+                    local vRoot = p.Character:FindFirstChild("HumanoidRootPart")
+                    local vHum = p.Character:FindFirstChildOfClass("Humanoid")
+                    if vRoot and vHum and vHum.Health > 0 then
+                        local d = (vRoot.Position - root.Position).Magnitude
+                        if d < minVDist then
+                            minVDist = d
+                            nearestVictim = vRoot
                         end
-                        root.CFrame = CFrame.new(root.Position + delta.Unit * math.min(delta.Magnitude, Config.FarmSpeed * 0.03))
-                        task.wait(0.03)
                     end
-                    task.wait(0.1)
-                    if root and root.Parent then root.CFrame = savedCF end
-                    isGrabbingGun = false
-                end)
+                end
+            end
+            if nearestVictim then
+                isLyingUnderground = true
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+                local killTargetPos = nearestVictim.Position - Vector3.new(0, 2.5, 0)
+                moveRootSmoothly(root, killTargetPos, dt, lieRot)
+                if minVDist <= 6.5 and (os.clock() - lastKillTick) > 0.25 then
+                    lastKillTick = os.clock()
+                    pcall(function() if knife then knife:Activate() end end)
+                end
+                statusMsg = "الحقيبة ممتلئة — ملاحقة آمنة (18.5)"
                 return
             end
         end
-    end
-    if isGrabbingGun then return end
 
-    if bagFull then
-        if Config.KillAllAfterFull and not isKillingAll and role == "قاتل" then
-            isKillingAll = true
-            task.spawn(function()
-                local knife = LocalPlayer.Backpack:FindFirstChild("Knife") or char:FindFirstChild("Knife")
-                if knife and knife.Parent == LocalPlayer.Backpack then
-                    hum:EquipTool(knife)
-                    task.wait(0.15)
-                end
-                for _, p in ipairs(Players:GetPlayers()) do
-                    if not Config.KillAllAfterFull or LocalPlayer:GetAttribute("Alive") ~= true then break end
-                    if p ~= LocalPlayer and p:GetAttribute("Alive") == true and p.Character and p.Character:FindFirstChild("HumanoidRootPart") then
-                        local tRoot = p.Character.HumanoidRootPart
-                        root.CFrame = CFrame.lookAt((tRoot.CFrame * CFrame.new(0, 0, 2.5)).Position, tRoot.Position)
-                        pcall(function() if knife then knife:Activate() end end)
-                        task.wait(0.18)
+        if Config.AutoResetFull then
+            if os.clock() - lastResetTick > 5 then
+                lastResetTick = os.clock()
+                statusMsg = "اكتملت الحقيبة 100%! انتحار فوري..."
+                task.delay(0.12, function()
+                    if LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid") then
+                        setUpright()
+                        LocalPlayer.Character:FindFirstChildOfClass("Humanoid").Health = 0
                     end
-                end
-                isKillingAll = false
-            end)
-        end
-        if isKillingAll then return end
-
-        if Config.AutoResetFull and not isResetting and (os.clock() - lastResetTick) > 5 then
-            isResetting = true
-            lastResetTick = os.clock()
-            statusMsg = "اكتملت الحقيبة 100%! انتحار فوري..."
-            setUpright()
-            pcall(function()
-                hum.Health = 0
-                hum:ChangeState(Enum.HumanoidStateType.Dead)
-            end)
-            task.delay(2.5, function() isResetting = false end)
+                end)
+            elseif isLyingUnderground then
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+                root.CFrame = CFrame.new(root.Position) * lieRot
+            end
             return
         end
 
+        -- نزول سلس بدون قفزة فجائية إلى -10
         isLyingUnderground = true
         root.AssemblyLinearVelocity = Vector3.zero
         root.AssemblyAngularVelocity = Vector3.zero
-        local curY = root.Position.Y
-        local nextY = (curY > -14) and math.max(-14, curY - Config.FarmSpeed * dt) or curY
-        root.CFrame = CFrame.new(root.Position.X, nextY, root.Position.Z) * CFrame.Angles(math.rad(Config.ProneAngle), 0, 0)
+        local hidePos = Vector3.new(root.Position.X, math.min(root.Position.Y, -10), root.Position.Z)
+        moveRootSmoothly(root, hidePos, dt, lieRot)
         statusMsg = "الحقيبة ممتلئة 100%! مختبئ تحت الأرض"
         return
     end
 
-    -- التجميع بالسرعة الديناميكية (20.0 -> 22.0 عند الاقتراب + 18.8 نادر)
+    -- التجميع الثابت بسرعة 18.5 بلا طرد
     isLyingUnderground = true
     root.AssemblyLinearVelocity = Vector3.zero
     root.AssemblyAngularVelocity = Vector3.zero
-    local lieRot = CFrame.Angles(math.rad(Config.ProneAngle), 0, 0)
 
     if not currentTarget or not isCoinValid(currentTarget) then
-        currentTarget = getFastestClusterCoin(root.Position, nil)
+        currentTarget = getFastestClusterCoin(root.Position)
+        arrivedAtTargetTick = 0
+    elseif (root.Position - currentTarget.Position).Magnitude <= SAFE_TOUCH_RANGE then
+        if arrivedAtTargetTick == 0 then
+            arrivedAtTargetTick = os.clock()
+        elseif (os.clock() - arrivedAtTargetTick) > 1.8 then
+            stuckCoins[currentTarget] = os.clock() + 10
+            currentTarget = getFastestClusterCoin(root.Position)
+            arrivedAtTargetTick = 0
+        end
+    else
+        arrivedAtTargetTick = 0
     end
 
     if currentTarget and isCoinValid(currentTarget) then
         local cPos = currentTarget.Position
         local targetPos = Vector3.new(cPos.X, cPos.Y - PRONE_DEPTH, cPos.Z)
+        local nextPos = moveRootSmoothly(root, targetPos, dt, lieRot)
 
-        local delta = targetPos - root.Position
-        local dist = delta.Magnitude
-        local activeSpeed, inRareDip = getEffectiveFarmSpeed(dist, dt)
-        local step = math.min(dist, activeSpeed * dt)
-        local nextPos = (dist > 0.05) and (root.Position + delta.Unit * step) or targetPos
-
-        root.CFrame = CFrame.new(nextPos) * lieRot
-
-        if HAS_FIRETOUCH and (cPos - nextPos).Magnitude <= EARLY_TOUCH_RANGE then
-            local now = os.clock()
-            if not touchedCoins[currentTarget] or (now - touchedCoins[currentTarget]) >= TOUCH_COOLDOWN then
-                touchedCoins[currentTarget] = now
-                pcall(function()
-                    firetouchinterest(root, currentTarget, 0)
-                    firetouchinterest(root, currentTarget, 1)
-                end)
-                local nextCoin = getFastestClusterCoin(nextPos, currentTarget)
-                if nextCoin then currentTarget = nextCoin end
-            end
-        end
-
-        if inRareDip then
-            statusMsg = string.format("سحب ديناميكي (%.1f تهدئة نادرة) %d/%d", activeSpeed, curBag, maxBag)
-        else
-            statusMsg = string.format("سحب ديناميكي (%.1f) %d/%d", activeSpeed, curBag, maxBag)
-        end
+        tryTouchPart(root, currentTarget, nextPos)
+        statusMsg = string.format("تجميع 18.5 (%d/%d) — %s", curBag, maxBag, currentTarget:GetAttribute("CoinID") or "Coin")
     else
-        getEffectiveFarmSpeed(nil, dt)
         root.CFrame = CFrame.new(root.Position) * lieRot
         statusMsg = "نائم تحت الأرض بانتظار عملات..."
     end
@@ -901,27 +811,9 @@ task.spawn(function()
     end
 end)
 
--- حلقة حماية AFK الدورية (كل 60 ثانية) + الطبقة 4 (تحريك مجهري في اللوبي)
 task.spawn(function()
-    local tickCount = 0
-    while task.wait(60) do
-        if Config.AntiAFK then
-            tickCount = tickCount + 1
-            disableIdledConnections()
-            if tickCount % 2 == 0 then
-                pulseRealActivity()
-            end
-            if LocalPlayer:GetAttribute("Alive") ~= true and LocalPlayer.Character then
-                local hum = LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
-                if hum and hum.Health > 0 then
-                    pcall(function()
-                        hum:Move(Vector3.new(0.15, 0, 0), true)
-                        task.wait(0.12)
-                        hum:Move(Vector3.zero, true)
-                    end)
-                end
-            end
-        end
+    while task.wait(480) do
+        if Config.AntiAFK then pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new(0, 0)) end) end
     end
 end)
 
